@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a native release workflow that builds the four Rust CLI targets and publishes `x-studio-local-ci-<platformId>-<version>.tgz` assets to the `v<version>` GitHub Release, and completed Rust CLI NDJSON parity for x-studio: `job.*` / `step.*` lifecycle events are emitted in `--json` mode, detached worker markers are written, and `retry` tails the worker log until the next pause/finish sentinel.
 - Fixed simulated Git fetches to write `FETCH_HEAD`, allowing actions to check out the fetched commit in detached mode.
 - Restored SLSA provenance for the `@redwoodjs/agent-ci` compatibility package so pnpm's no-downgrade trust policy can upgrade safely.
 - Renamed Agent CI to Local CI. The canonical npm package is now `run-local-ci` and the executable is `local-ci`; `@redwoodjs/agent-ci`, the `agent-ci` executable, `AGENT_CI_*`, `.env.agent-ci`, and legacy Docker resources remain supported compatibility aliases through the remaining `0.x` releases.

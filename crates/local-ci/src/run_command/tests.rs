@@ -638,6 +638,133 @@ fn job_lifecycle_events_match_launcher_event_shapes() {
 }
 
 #[test]
+fn emit_job_lifecycle_events_writes_x_studio_ndjson_contract() {
+    let job = planned_job("test", &[], None);
+    let workflow = WorkflowRunPlan {
+        workflow_path: PathBuf::from("/repo/.github/workflows/ci.yml"),
+        diagnostics: Vec::new(),
+        jobs: vec![job.clone()],
+        schedule: vec![vec![schedule_key(&job)]],
+    };
+    let outcome = JobExecutionOutcome {
+        schedule_key: schedule_key(&job),
+        result: JobResult {
+            name: "test".to_owned(),
+            workflow: "ci.yml".to_owned(),
+            succeeded: false,
+            paused: false,
+            duration_ms: 42,
+            failed_step: Some("Run tests".to_owned()),
+            debug_log_path: None,
+            steps: vec![
+                local_ci_runtime::runner::StepResult {
+                    name: "Run tests".to_owned(),
+                    status: StepStatus::Passed,
+                    log_path: None,
+                },
+                local_ci_runtime::runner::StepResult {
+                    name: "Upload".to_owned(),
+                    status: StepStatus::Failed,
+                    log_path: None,
+                },
+            ],
+        },
+        status: JobResultStatus::Failure,
+        outputs: BTreeMap::new(),
+    };
+    let mut stdout = Vec::new();
+
+    emit_job_lifecycle_events(&workflow, &outcome, &mut stdout);
+
+    let lines = String::from_utf8(stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(lines.len(), 6);
+
+    // x-studio LocalCiRunner summarizes job/step lifecycle from these fields.
+    assert_eq!(lines[0]["event"], "job.start");
+    assert_eq!(lines[0]["job"], "test");
+    assert_eq!(lines[0]["runner"], job.runner_name.as_str());
+    assert_eq!(lines[0]["workflow"], "ci.yml");
+    assert_eq!(lines[1]["event"], "step.start");
+    assert_eq!(lines[1]["job"], "test");
+    assert_eq!(lines[1]["runner"], job.runner_name.as_str());
+    assert_eq!(lines[1]["step"], "Run tests");
+    assert_eq!(lines[1]["index"], 1);
+    assert_eq!(lines[2]["event"], "step.finish");
+    assert_eq!(lines[2]["status"], "passed");
+    assert_eq!(lines[3]["event"], "step.start");
+    assert_eq!(lines[3]["step"], "Upload");
+    assert_eq!(lines[3]["index"], 2);
+    assert_eq!(lines[4]["event"], "step.finish");
+    assert_eq!(lines[4]["status"], "failed");
+    assert_eq!(lines[5]["event"], "job.finish");
+    assert_eq!(lines[5]["job"], "test");
+    assert_eq!(lines[5]["runner"], job.runner_name.as_str());
+    assert_eq!(lines[5]["workflow"], "ci.yml");
+    assert_eq!(lines[5]["status"], "failed");
+    assert_eq!(lines[5]["durationMs"], 42);
+}
+
+#[test]
+fn tail_log_prints_non_event_lines_and_stops_on_sentinels() {
+    let dir = temp_dir("tail-sentinel");
+    let log = dir.join("worker.log");
+    let job_event =
+        r#"{"event":"job.start","job":"test","runner":"local-ci-1-j1","workflow":"ci.yml"}"#;
+    let pause_event = r#"{"event":"run.paused","runner":"local-ci-1-j1","step":"test","attempt":1,"workflow":"ci.yml","retry_cmd":"local-ci retry --name local-ci-1-j1"}"#;
+    fs::write(&log, format!("plain line\n{job_event}\n{pause_event}\n")).unwrap();
+    let mut stdout = Vec::new();
+
+    let outcome = tail_log_for_outcome(&log, 0, || true, &mut stdout);
+
+    assert_eq!(outcome, TailOutcome::Paused);
+    let stdout = String::from_utf8(stdout).unwrap();
+    assert!(stdout.contains("plain line"));
+    assert!(stdout.contains(pause_event));
+    assert!(stdout.contains("Job paused. Worker continues in background."));
+    assert!(!stdout.contains(job_event));
+}
+
+#[test]
+fn tail_log_reports_run_finish_and_worker_death() {
+    let dir = temp_dir("tail-finish");
+    let log = dir.join("worker.log");
+    fs::write(&log, "{\"event\":\"run.finish\",\"status\":\"failed\"}\n").unwrap();
+    let mut stdout = Vec::new();
+
+    let outcome = tail_log_for_outcome(&log, 0, || true, &mut stdout);
+
+    assert_eq!(outcome, TailOutcome::Finished(false));
+
+    let empty = dir.join("empty.log");
+    fs::write(&empty, "").unwrap();
+    let mut stdout = Vec::new();
+    let dead = || false;
+    assert_eq!(
+        tail_log_for_outcome(&empty, 0, dead, &mut stdout),
+        TailOutcome::Died
+    );
+}
+
+#[test]
+fn reads_detached_worker_marker_payload() {
+    let dir = temp_dir("detached-marker");
+    fs::write(
+        dir.join("detached.json"),
+        r#"{"workerLogPath":"/tmp/worker.log","workerPid":123}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        read_detached_marker(&dir),
+        Some(("/tmp/worker.log".to_owned(), 123))
+    );
+}
+
+#[test]
 fn discovers_relevant_workflows_and_reports_skips() {
     let repo = temp_dir("relevant");
     let workflow_dir = repo.join(".github/workflows");

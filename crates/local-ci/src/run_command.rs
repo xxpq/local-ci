@@ -112,7 +112,7 @@ pub fn run_run_command(args: RunArgs, stdout: &mut impl Write, stderr: &mut impl
             if !json_mode {
                 write_plan_summary(&plan, stdout);
             }
-            let exit_code = execute_run_plan(&plan, stdout, stderr, sentinel_mode);
+            let exit_code = execute_run_plan(&plan, stdout, stderr, sentinel_mode, json_mode);
             if sentinel_mode {
                 emit_run_finish_event(if exit_code == 0 { "passed" } else { "failed" }, stdout);
             }
@@ -149,6 +149,31 @@ pub use discovery::{
 pub use events::job_lifecycle_events;
 pub use local_ci_runtime::runner::{dtu_job_seed_for_planned_job, runner_execution_plan_for_job};
 pub use plan::{plan_all_workflows, plan_run};
+
+pub(crate) const PAUSED_EXIT_CODE: i32 = 77;
+
+pub(crate) enum DetachedTailResult {
+    Paused,
+    Finished(bool),
+    Died,
+}
+
+pub(crate) fn tail_detached_log(
+    log_path: &Path,
+    start_offset: u64,
+    is_alive: impl FnMut() -> bool,
+    stdout: &mut dyn Write,
+) -> DetachedTailResult {
+    match events::tail_log_for_outcome(log_path, start_offset, is_alive, stdout) {
+        events::TailOutcome::Paused => DetachedTailResult::Paused,
+        events::TailOutcome::Finished(passed) => DetachedTailResult::Finished(passed),
+        events::TailOutcome::Died => DetachedTailResult::Died,
+    }
+}
+
+pub(crate) fn detached_worker_marker(run_dir: &Path) -> Option<(String, u32)> {
+    events::read_detached_marker(run_dir)
+}
 
 #[cfg(test)]
 mod tests;

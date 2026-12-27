@@ -173,8 +173,9 @@ pub(super) fn execute_run_plan(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     json_mode: bool,
+    lifecycle_events: bool,
 ) -> i32 {
-    match execute_run_plan_inner(plan, stdout, stderr, json_mode) {
+    match execute_run_plan_inner(plan, stdout, stderr, json_mode, lifecycle_events) {
         Ok(status) => status,
         Err(err) => {
             let _ = writeln!(stderr, "[Local CI] Error: {err}");
@@ -190,6 +191,7 @@ fn execute_workflow_with_shared(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     json_mode: bool,
+    lifecycle_events: bool,
 ) -> Result<Vec<JobResult>, String> {
     let workflow = shared.workflow.clone();
     let mut completed_results = BTreeMap::<String, JobResultStatus>::new();
@@ -254,6 +256,9 @@ fn execute_workflow_with_shared(
         )?;
 
         for outcome in outcomes {
+            if lifecycle_events {
+                emit_job_lifecycle_events(&workflow, &outcome, stdout);
+            }
             record_completed_outcome(
                 &workflow,
                 outcome,
@@ -438,6 +443,7 @@ fn execute_all_workflows_parallel_shared(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     json_mode: bool,
+    lifecycle_events: bool,
     process_env: &BTreeMap<String, String>,
     working_dir: &Path,
     logs_dir: &Path,
@@ -532,6 +538,7 @@ fn execute_all_workflows_parallel_shared(
                 &mut out,
                 &mut err,
                 json_mode,
+                lifecycle_events,
             ) {
                 Ok(job_results) => job_results,
                 Err(error) => {
@@ -568,6 +575,7 @@ pub(super) fn execute_run_plan_inner(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
     json_mode: bool,
+    lifecycle_events: bool,
 ) -> Result<i32, String> {
     let started_at = event_timestamp();
     let process_env = crate::env::effective_process_env();
@@ -617,6 +625,7 @@ pub(super) fn execute_run_plan_inner(
             stdout,
             stderr,
             json_mode,
+            lifecycle_events,
             &process_env,
             &working_dir,
             &logs_dir,
@@ -766,6 +775,9 @@ pub(super) fn execute_run_plan_inner(
 
             for outcome in outcomes {
                 any_failed |= !outcome.result.succeeded;
+                if lifecycle_events {
+                    emit_job_lifecycle_events(workflow, &outcome, stdout);
+                }
                 record_completed_outcome(
                     workflow,
                     outcome,

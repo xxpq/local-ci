@@ -219,6 +219,7 @@ fn execute_linux_wave_job(
         Some(&job.runner_name),
     )
     .map_err(|err| err.to_string())?;
+    write_detached_marker(&log_context.run_dir);
     let dirs = create_rust_run_directories(
         &shared.working_dir,
         &log_context.run_dir,

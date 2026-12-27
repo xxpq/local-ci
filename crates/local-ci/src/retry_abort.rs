@@ -1,3 +1,6 @@
+use crate::run_command::{
+    DetachedTailResult, PAUSED_EXIT_CODE, detached_worker_marker, tail_detached_log,
+};
 use crate::{RetryAbortArgs, RetryFromStep};
 use std::collections::BTreeMap;
 use std::fs;
@@ -105,9 +108,13 @@ where
         return 1;
     }
 
+    let run_dir = signals_dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| signals_dir.clone());
+
     if kind == RetryAbortKind::Retry {
-        let run_dir = signals_dir.parent().unwrap_or(&signals_dir);
-        if let Err(err) = sync_workspace(run_dir, &options.current_dir, stdout) {
+        if let Err(err) = sync_workspace(&run_dir, &options.current_dir, stdout) {
             let _ = writeln!(stderr, "[Local CI] Error: Failed to sync workspace: {err}");
             return 1;
         }
@@ -125,6 +132,20 @@ where
             }
         }
     }
+
+    // Snapshot the detached worker log offset BEFORE writing the signal file so
+    // a sentinel emitted right after the signal is not missed. No-op when the
+    // run was not launched through the detached launcher.
+    let retry_tail = if kind == RetryAbortKind::Retry {
+        detached_worker_marker(&run_dir).map(|(worker_log_path, worker_pid)| {
+            let start_offset = fs::metadata(&worker_log_path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            (worker_log_path, worker_pid, start_offset)
+        })
+    } else {
+        None
+    };
 
     if let Err(err) = fs::write(signals_dir.join(kind.as_str()), "") {
         let _ = writeln!(
@@ -150,7 +171,51 @@ where
         "[Local CI] Sent '{}' signal to {runner_name}{extra}",
         kind.as_str()
     );
+    if let Some((worker_log_path, worker_pid, start_offset)) = retry_tail {
+        return tail_detached_retry(&worker_log_path, worker_pid, start_offset, stdout);
+    }
     0
+}
+
+fn tail_detached_retry(
+    worker_log_path: &str,
+    worker_pid: u32,
+    start_offset: u64,
+    stdout: &mut dyn Write,
+) -> i32 {
+    let is_alive = || is_pid_alive(worker_pid);
+    match tail_detached_log(Path::new(worker_log_path), start_offset, is_alive, stdout) {
+        DetachedTailResult::Paused => PAUSED_EXIT_CODE,
+        DetachedTailResult::Finished(passed) => {
+            if passed {
+                0
+            } else {
+                1
+            }
+        }
+        DetachedTailResult::Died => 1,
+    }
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 pub fn find_signals_dir(working_dir: &Path, runner_name: &str) -> Option<PathBuf> {
@@ -415,6 +480,89 @@ mod tests {
         assert_eq!(exit, 0);
         assert_eq!(fs::read_to_string(signals.join("from-step")).unwrap(), "*");
         assert!(String::from_utf8(stdout).unwrap().contains("from step 1"));
+    }
+
+    #[test]
+    fn tail_detached_retry_maps_finish_pause_and_death() {
+        let root = temp_dir("tail-retry");
+        let log = root.join("worker.log");
+        let pid = std::process::id();
+
+        fs::write(&log, "{\"event\":\"run.finish\",\"status\":\"passed\"}\n").unwrap();
+        let mut stdout = Vec::new();
+        assert_eq!(
+            tail_detached_retry(log.to_str().unwrap(), pid, 0, &mut stdout),
+            0
+        );
+        assert!(
+            String::from_utf8(stdout)
+                .unwrap()
+                .contains("\"event\":\"run.finish\"")
+        );
+
+        fs::write(
+            &log,
+            "{\"event\":\"run.paused\",\"runner\":\"runner-one\"}\n",
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        assert_eq!(
+            tail_detached_retry(log.to_str().unwrap(), pid, 0, &mut stdout),
+            PAUSED_EXIT_CODE
+        );
+        assert!(
+            String::from_utf8(stdout)
+                .unwrap()
+                .contains("Job paused. Worker continues in background.")
+        );
+
+        let empty = root.join("empty.log");
+        fs::write(&empty, "").unwrap();
+        let mut stdout = Vec::new();
+        assert_eq!(
+            tail_detached_retry(empty.to_str().unwrap(), u32::MAX, 0, &mut stdout),
+            1
+        );
+    }
+
+    #[test]
+    fn retry_tails_detached_worker_log_from_marker() {
+        let root = temp_dir("retry-detached");
+        let signals = paused_runner(&root, "runner-one");
+        let run_dir = signals.parent().unwrap();
+        fs::write(
+            run_dir.join("detached.json"),
+            format!(
+                "{{\"workerLogPath\":\"{}\",\"workerPid\":{}}}",
+                root.join("missing-worker.log").display(),
+                u32::MAX
+            ),
+        )
+        .unwrap();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let args = RetryAbortArgs {
+            runner_name: Some("runner-one".to_owned()),
+            from_step: None,
+        };
+
+        let exit = send_signal(
+            RetryAbortKind::Retry,
+            &args,
+            &opts(&root),
+            &mut stdout,
+            &mut stderr,
+            |_| true,
+            |_, _, _| Ok(()),
+        );
+
+        assert_eq!(exit, 1);
+        assert!(signals.join("retry").exists());
+        assert!(
+            String::from_utf8(stdout)
+                .unwrap()
+                .contains("Sent 'retry' signal")
+        );
     }
 
     #[test]

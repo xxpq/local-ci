@@ -113,14 +113,80 @@ pub(super) fn detached_worker_log_path() -> Result<PathBuf, String> {
     )))
 }
 
+/// Drop the detached-worker marker into a job run dir so `local-ci retry
+/// --name <runner>` can locate the worker log and tail it after sending the
+/// retry signal. No-op outside detached mode.
+pub(super) fn write_detached_marker(run_dir: &Path) {
+    if !is_detached_worker() {
+        return;
+    }
+    let Some(log_path) = crate::env::effective_var_os(DETACHED_ENV) else {
+        return;
+    };
+    let marker = serde_json::json!({
+        "workerLogPath": log_path.to_string_lossy(),
+        "workerPid": std::process::id(),
+    });
+    if let Ok(serialized) = serde_json::to_string(&marker) {
+        let _ = fs::write(run_dir.join(DETACHED_MARKER_FILENAME), serialized);
+    }
+}
+
+/// Read a detached-worker marker written by the current or another process.
+pub(super) fn read_detached_marker(run_dir: &Path) -> Option<(String, u32)> {
+    let raw = fs::read_to_string(run_dir.join(DETACHED_MARKER_FILENAME)).ok()?;
+    let parsed = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    let worker_log_path = parsed.get("workerLogPath")?.as_str()?.to_owned();
+    let worker_pid = u32::try_from(parsed.get("workerPid")?.as_u64()?).ok()?;
+    Some((worker_log_path, worker_pid))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TailOutcome {
+    Paused,
+    Finished(bool),
+    Died,
+}
+
 pub(super) fn tail_detached_worker(
     log_path: &Path,
     child: &mut std::process::Child,
     stdout: &mut impl Write,
 ) -> i32 {
-    let mut offset = 0_u64;
+    let mut child_status: Option<i32> = None;
+    let is_alive = || match child.try_wait() {
+        Ok(Some(status)) => {
+            child_status = Some(status.code().unwrap_or(1));
+            false
+        }
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    match tail_log_for_outcome(log_path, 0, is_alive, stdout) {
+        TailOutcome::Paused => PAUSED_EXIT_CODE,
+        TailOutcome::Finished(passed) => {
+            if passed {
+                0
+            } else {
+                1
+            }
+        }
+        TailOutcome::Died => child_status.unwrap_or(1),
+    }
+}
+
+/// Poll-and-print loop shared by the detached launcher and `retry`.
+/// Forwards non-event log lines and `run.paused` / `run.finish` sentinels to
+/// stdout; other recognized lifecycle events stay in the worker log.
+pub(super) fn tail_log_for_outcome(
+    log_path: &Path,
+    start_offset: u64,
+    mut is_alive: impl FnMut() -> bool,
+    stdout: &mut dyn Write,
+) -> TailOutcome {
+    let mut offset = start_offset;
     let mut buffer = String::new();
-    let mut drained_after_exit = false;
+    let mut drained_after_death = false;
 
     loop {
         if let Ok((new_offset, chunk)) = read_log_chunk(log_path, offset) {
@@ -136,17 +202,13 @@ pub(super) fn tail_detached_worker(
                     Some("run.paused") => {
                         let _ = writeln!(stdout, "{line}");
                         write_pause_hint(stdout, &event, log_path);
-                        return PAUSED_EXIT_CODE;
+                        return TailOutcome::Paused;
                     }
                     Some("run.finish") => {
                         let _ = writeln!(stdout, "{line}");
-                        return if event.get("status").and_then(serde_json::Value::as_str)
-                            == Some("passed")
-                        {
-                            0
-                        } else {
-                            1
-                        };
+                        let passed = event.get("status").and_then(serde_json::Value::as_str)
+                            == Some("passed");
+                        return TailOutcome::Finished(passed);
                     }
                     Some(_) => continue,
                     None => {}
@@ -155,18 +217,16 @@ pub(super) fn tail_detached_worker(
             let _ = writeln!(stdout, "{line}");
         }
 
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if drained_after_exit {
-                    if !buffer.is_empty() {
-                        let _ = write!(stdout, "{buffer}");
-                    }
-                    return status.code().unwrap_or(1);
+        if !is_alive() {
+            if drained_after_death {
+                if !buffer.is_empty() {
+                    let _ = write!(stdout, "{buffer}");
                 }
-                drained_after_exit = true;
+                return TailOutcome::Died;
             }
-            Ok(None) => {}
-            Err(_) => return 1,
+            drained_after_death = true;
+            thread::sleep(Duration::from_millis(100));
+            continue;
         }
 
         thread::sleep(Duration::from_millis(100));
@@ -208,11 +268,7 @@ pub(super) fn parse_log_event(line: &str) -> Option<serde_json::Value> {
     .then_some(value)
 }
 
-pub(super) fn write_pause_hint(
-    stdout: &mut impl Write,
-    event: &serde_json::Value,
-    log_path: &Path,
-) {
+pub(super) fn write_pause_hint(stdout: &mut dyn Write, event: &serde_json::Value, log_path: &Path) {
     let runner = event
         .get("runner")
         .and_then(serde_json::Value::as_str)
@@ -333,6 +389,23 @@ pub fn job_lifecycle_events(
         "durationMs": result.duration_ms,
     }));
     events
+}
+
+pub(super) fn emit_job_lifecycle_events(
+    workflow: &WorkflowRunPlan,
+    outcome: &JobExecutionOutcome,
+    stdout: &mut impl Write,
+) {
+    let Some(job) = workflow
+        .jobs
+        .iter()
+        .find(|job| schedule_key(job) == outcome.schedule_key)
+    else {
+        return;
+    };
+    for event in job_lifecycle_events(&outcome.result.workflow, job, &outcome.result) {
+        emit_json_event(stdout, event);
+    }
 }
 
 pub(super) fn json_step_status(status: StepStatus) -> &'static str {

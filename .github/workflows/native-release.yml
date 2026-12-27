@@ -1,0 +1,190 @@
+name: Native Release (x-studio)
+
+# Build the four Rust native binaries and publish x-studio runtime assets to the
+# v<version> GitHub Release. The version comes from packages/cli/package.json,
+# matching the x-studio release contract:
+#   x-studio-local-ci-<platformId>-<version>.tgz
+#   package/bin/local-ci
+#   package/build.json  { version, sha256, sourceCommit, target }
+#   package/package.json
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Resolve version from packages/cli/package.json
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(jq -r '.version // empty' packages/cli/package.json)"
+          if [ -z "$version" ]; then
+            echo "packages/cli/package.json is missing a version" >&2
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve native build matrix
+        id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          matrix='{"include":[{"name":"linux-x64","runner":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"name":"linux-arm64","runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"},{"name":"macos-x64","runner":"macos-13","target":"x86_64-apple-darwin"},{"name":"macos-arm64","runner":"macos-15","target":"aarch64-apple-darwin"}]}'
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: Validate Rust workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Setup Rust
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          rustup default stable
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --workspace --all-targets
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: [prepare, validate]
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+
+      - name: Setup Rust
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${{ matrix.target }}"
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --release -p local-ci --target "$TARGET"
+
+      - name: Package x-studio release asset
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PLATFORM: ${{ matrix.name }}
+          TARGET: ${{ matrix.target }}
+          SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          asset="x-studio-local-ci-${PLATFORM}-${VERSION}.tgz"
+          staging="dist/${PLATFORM}/package"
+          mkdir -p "${staging}/bin"
+          cp "target/${TARGET}/release/local-ci" "${staging}/bin/local-ci"
+          chmod +x "${staging}/bin/local-ci"
+
+          if [[ "${PLATFORM}" == macos-* ]]; then
+            codesign --force --sign - "${staging}/bin/local-ci"
+          fi
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256="$(sha256sum "${staging}/bin/local-ci" | awk '{print $1}')"
+          else
+            sha256="$(shasum -a 256 "${staging}/bin/local-ci" | awk '{print $1}')"
+          fi
+
+          printf '{\n  "version": "%s",\n  "sha256": "%s",\n  "sourceCommit": "%s",\n  "target": "%s"\n}\n' \
+            "${VERSION}" "${sha256}" "${SOURCE_COMMIT}" "${TARGET}" > "${staging}/build.json"
+          printf '{\n  "name": "x-studio-local-ci",\n  "version": "%s",\n  "private": true,\n  "bin": {\n    "local-ci": "bin/local-ci"\n  }\n}\n' \
+            "${VERSION}" > "${staging}/package.json"
+
+          tar -C "dist/${PLATFORM}" -czf "dist/${asset}" package
+          echo "asset=${asset}" >> "$GITHUB_ENV"
+
+      - name: Upload release asset artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: x-studio-local-ci-${{ matrix.name }}
+          path: dist/${{ env.asset }}
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, validate, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: x-studio-local-ci-*
+          merge-multiple: true
+          path: dist/release
+
+      - name: Verify downloaded release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(dist/release/x-studio-local-ci-*.tgz)
+          if [ "${#files[@]}" -ne 4 ]; then
+            echo "expected 4 release assets, found ${#files[@]}" >&2
+            ls -la dist/release >&2 || true
+            exit 1
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.prepare.outputs.version }}
+          name: Local CI v${{ needs.prepare.outputs.version }}
+          body: |
+            Native Rust CLI binaries built from `main` (version ${{ needs.prepare.outputs.version }}).
+
+            x-studio runtime assets:
+            - `linux-x64` / `linux-arm64` / `macos-x64` / `macos-arm64`
+            - `x-studio-local-ci-<platformId>-<version>.tgz`
+            - tarball layout: `package/bin/local-ci`, `package/build.json`, `package/package.json`
+
+            每次推送到 `main` 都会复用同一版本的 Release 并覆盖同名资产文件。
+          files: dist/release/x-studio-local-ci-*.tgz
+          fail_on_unmatched_files: true
+          reuse_releases: true
+          overwrite: true
+          draft: false
+          prerelease: false

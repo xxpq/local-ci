@@ -428,4 +428,4 @@ pub(super) fn format_planned_target(target: &PlannedJobTarget) -> String {
 
 pub(super) const EVENT_SCHEMA_VERSION: u32 = 1;
 pub(super) const DETACHED_ENV: &str = "LOCAL_CI_DETACHED";
-pub(super) const PAUSED_EXIT_CODE: i32 = 77;
+pub(super) const DETACHED_MARKER_FILENAME: &str = "detached.json";

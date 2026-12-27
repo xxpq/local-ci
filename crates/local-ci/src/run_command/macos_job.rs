@@ -37,6 +37,7 @@ pub(super) fn execute_macos_planned_job(
         Some(&job.runner_name),
     )
     .map_err(|err| err.to_string())?;
+    write_detached_marker(&log_context.run_dir);
     let labels = macos_labels_for_job(job);
     let image_resolution = resolve_macos_vm_image(
         &labels,
