@@ -1,10 +1,10 @@
 name: Native Release (x-studio)
 
-# Build the four Rust native binaries and publish x-studio runtime assets to the
+# Build the six Rust native binaries and publish x-studio runtime assets to the
 # v<version> GitHub Release. The version comes from packages/cli/package.json,
 # matching the x-studio release contract:
 #   x-studio-local-ci-<platformId>-<version>.tgz
-#   package/bin/local-ci
+#   package/bin/local-ci (local-ci.exe on Windows)
 #   package/build.json  { version, sha256, sourceCommit, target }
 #   package/package.json
 on:
@@ -46,7 +46,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          matrix='{"include":[{"name":"linux-x64","runner":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"name":"linux-arm64","runner":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu"},{"name":"macos-arm64","runner":"macos-15","target":"aarch64-apple-darwin"}]}'
+          matrix='{"include":[{"name":"linux-x64","runner":"ubuntu-latest","target":"x86_64-unknown-linux-gnu"},{"name":"linux-arm64","runner":"ubuntu-26.04-arm","target":"aarch64-unknown-linux-gnu"},{"name":"macos-x64","runner":"macos-26-intel","target":"x86_64-apple-darwin"},{"name":"macos-arm64","runner":"macos-latest","target":"aarch64-apple-darwin"},{"name":"win32-x64","runner":"windows-latest","target":"x86_64-pc-windows-msvc"},{"name":"win32-arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}]}'
           echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
 
   validate:
@@ -86,6 +86,7 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
 
       - name: Setup Rust
+        shell: bash
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
@@ -98,6 +99,7 @@ jobs:
           rustup target add "${{ matrix.target }}"
 
       - name: Build release binary
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: cargo build --release -p local-ci --target "$TARGET"
@@ -115,23 +117,29 @@ jobs:
           asset="x-studio-local-ci-${PLATFORM}-${VERSION}.tgz"
           staging="dist/${PLATFORM}/package"
           mkdir -p "${staging}/bin"
-          cp "target/${TARGET}/release/local-ci" "${staging}/bin/local-ci"
-          chmod +x "${staging}/bin/local-ci"
+
+          bin_name="local-ci"
+          case "${TARGET}" in
+            *-windows-*) bin_name="local-ci.exe" ;;
+          esac
+
+          cp "target/${TARGET}/release/${bin_name}" "${staging}/bin/${bin_name}"
+          chmod +x "${staging}/bin/${bin_name}"
 
           if [[ "${PLATFORM}" == macos-* ]]; then
-            codesign --force --sign - "${staging}/bin/local-ci"
+            codesign --force --sign - "${staging}/bin/${bin_name}"
           fi
 
           if command -v sha256sum >/dev/null 2>&1; then
-            sha256="$(sha256sum "${staging}/bin/local-ci" | awk '{print $1}')"
+            sha256="$(sha256sum "${staging}/bin/${bin_name}" | awk '{print $1}')"
           else
-            sha256="$(shasum -a 256 "${staging}/bin/local-ci" | awk '{print $1}')"
+            sha256="$(shasum -a 256 "${staging}/bin/${bin_name}" | awk '{print $1}')"
           fi
 
           printf '{\n  "version": "%s",\n  "sha256": "%s",\n  "sourceCommit": "%s",\n  "target": "%s"\n}\n' \
             "${VERSION}" "${sha256}" "${SOURCE_COMMIT}" "${TARGET}" > "${staging}/build.json"
-          printf '{\n  "name": "x-studio-local-ci",\n  "version": "%s",\n  "private": true,\n  "bin": {\n    "local-ci": "bin/local-ci"\n  }\n}\n' \
-            "${VERSION}" > "${staging}/package.json"
+          printf '{\n  "name": "x-studio-local-ci",\n  "version": "%s",\n  "private": true,\n  "bin": {\n    "local-ci": "bin/%s"\n  }\n}\n' \
+            "${VERSION}" "${bin_name}" > "${staging}/package.json"
 
           tar -C "dist/${PLATFORM}" -czf "dist/${asset}" package
           echo "asset=${asset}" >> "$GITHUB_ENV"
@@ -159,11 +167,14 @@ jobs:
 
       - name: Verify downloaded release assets
         shell: bash
+        env:
+          MATRIX: ${{ needs.prepare.outputs.matrix }}
         run: |
           set -euo pipefail
+          expected="$(jq '.include | length' <<< "${MATRIX}")"
           files=(dist/release/x-studio-local-ci-*.tgz)
-          if [ "${#files[@]}" -ne 4 ]; then
-            echo "expected 4 release assets, found ${#files[@]}" >&2
+          if [ "${#files[@]}" -ne "${expected}" ]; then
+            echo "expected ${expected} release assets, found ${#files[@]}" >&2
             ls -la dist/release >&2 || true
             exit 1
           fi
@@ -177,9 +188,9 @@ jobs:
             Native Rust CLI binaries built from `main` (version ${{ needs.prepare.outputs.version }}).
 
             x-studio runtime assets:
-            - `linux-x64` / `linux-arm64` / `macos-x64` / `macos-arm64`
+            - `linux-x64` / `linux-arm64` / `macos-x64` / `macos-arm64` / `win32-x64` / `win32-arm64`
             - `x-studio-local-ci-<platformId>-<version>.tgz`
-            - tarball layout: `package/bin/local-ci`, `package/build.json`, `package/package.json`
+            - tarball layout: `package/bin/local-ci` (`local-ci.exe` on Windows), `package/build.json`, `package/package.json`
 
             每次推送到 `main` 都会复用同一版本的 Release 并覆盖同名资产文件。
           files: dist/release/x-studio-local-ci-*.tgz
