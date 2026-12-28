@@ -388,6 +388,52 @@ fn plan_expands_matrix_jobs_with_runner_names_and_strategy_metadata() {
 }
 
 #[test]
+fn plan_expands_matrix_expressions_in_job_name_and_runs_on() {
+    let repo = init_repo();
+    let workflow_path = repo.join(".github/workflows/matrix-expr.yml");
+    fs::create_dir_all(workflow_path.parent().unwrap()).unwrap();
+    fs::write(
+        &workflow_path,
+        r#"name: Matrix expressions
+on: push
+jobs:
+  rust-cli:
+    name: Rust CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    steps:
+      - run: echo hi
+"#,
+    )
+    .unwrap();
+    let args = RunArgs {
+        workflow: Some(workflow_path.to_string_lossy().into_owned()),
+        ..RunArgs::default()
+    };
+
+    let plan = plan_run(&args, &repo).unwrap();
+    let jobs = &plan.workflows[0].jobs;
+
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].display_name, "Rust CLI (ubuntu-24.04)");
+    assert_eq!(
+        jobs[0].target,
+        PlannedJobTarget::Linux {
+            runs_on: "ubuntu-24.04".to_owned()
+        }
+    );
+    assert_eq!(jobs[1].display_name, "Rust CLI (macos-26)");
+    assert_eq!(
+        jobs[1].target,
+        PlannedJobTarget::MacOs {
+            runs_on: "macos-26".to_owned()
+        }
+    );
+}
+
+#[test]
 fn plan_collapses_matrix_jobs_when_no_matrix_is_set() {
     let repo = init_repo();
     let workflow = write_matrix_workflow(&repo);

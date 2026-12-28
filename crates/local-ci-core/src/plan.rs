@@ -183,12 +183,14 @@ pub fn try_plan_workflow_document(
         .filter_map(|expanded| {
             let job = workflow.jobs.get(&expanded.job_id)?;
             let env = merged_job_env(workflow, job);
+            let expression_context =
+                job_planning_context(expanded.matrix_context.as_ref(), &env, &BTreeMap::new());
             Some(PlannedJob {
                 id: job.id.clone(),
                 source_job_id: job.id.clone(),
-                display_name: job.name.clone().unwrap_or_else(|| job.id.clone()),
+                display_name: planned_job_display_name(job, &expression_context),
                 runner_name: expanded.runner_name,
-                target: planned_job_target(job),
+                target: planned_job_target(job, &expression_context),
                 needs: job.needs.clone(),
                 if_condition: job.if_condition.clone(),
                 outputs: job.outputs.clone(),
@@ -325,7 +327,27 @@ pub fn planned_step_name(step: &WorkflowStep, index: usize) -> String {
         .unwrap_or_else(|| format!("Step {}", index + 1))
 }
 
-pub fn planned_job_target(job: &WorkflowJob) -> PlannedJobTarget {
+pub fn job_planning_context(
+    matrix_context: Option<&MatrixContext>,
+    env: &BTreeMap<String, String>,
+    inputs: &BTreeMap<String, String>,
+) -> ExpressionContext {
+    ExpressionContext {
+        matrix: matrix_context.cloned().unwrap_or_default(),
+        env: env.clone(),
+        inputs: inputs.clone(),
+        ..ExpressionContext::default()
+    }
+}
+
+pub fn planned_job_display_name(job: &WorkflowJob, context: &ExpressionContext) -> String {
+    job.name
+        .as_deref()
+        .map(|name| expand_expressions(name, context))
+        .unwrap_or_else(|| job.id.clone())
+}
+
+pub fn planned_job_target(job: &WorkflowJob, context: &ExpressionContext) -> PlannedJobTarget {
     if let Some(uses) = &job.uses {
         return PlannedJobTarget::ReusableWorkflow { uses: uses.clone() };
     }
@@ -333,6 +355,7 @@ pub fn planned_job_target(job: &WorkflowJob) -> PlannedJobTarget {
     let Some(runs_on) = job.runs_on.as_ref().map(format_runs_on) else {
         return PlannedJobTarget::Unknown;
     };
+    let runs_on = expand_expressions(&runs_on, context);
 
     if runs_on.to_ascii_lowercase().contains("macos") {
         PlannedJobTarget::MacOs { runs_on }

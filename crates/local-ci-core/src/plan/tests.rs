@@ -191,6 +191,51 @@ fn success_status_function_can_run_after_skipped_need() {
 }
 
 #[test]
+fn expands_matrix_expressions_in_display_name_and_runs_on_target() {
+    let dir = std::env::temp_dir().join(format!(
+        "local-ci-core-plan-matrix-expr-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    let workflow_path = dir.join("matrix-expr.yml");
+    fs::write(
+        &workflow_path,
+        r#"name: Matrix expressions
+on: push
+jobs:
+  rust-cli:
+    name: Rust CLI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    steps:
+      - run: echo hi
+"#,
+    )
+    .unwrap();
+    let workflow = parse_workflow_file(&workflow_path).unwrap();
+
+    let plan = plan_workflow_document(&workflow, 1, false);
+
+    assert_eq!(plan.jobs.len(), 2);
+    assert_eq!(plan.jobs[0].display_name, "Rust CLI (ubuntu-24.04)");
+    assert_eq!(
+        plan.jobs[0].target,
+        PlannedJobTarget::Linux {
+            runs_on: "ubuntu-24.04".to_owned()
+        }
+    );
+    assert_eq!(plan.jobs[1].display_name, "Rust CLI (macos-26)");
+    assert_eq!(
+        plan.jobs[1].target,
+        PlannedJobTarget::MacOs {
+            runs_on: "macos-26".to_owned()
+        }
+    );
+}
+
+#[test]
 fn fixture_plan_contracts_match_snapshots() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let fixtures = manifest.join("../local-ci/fixtures");

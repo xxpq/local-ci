@@ -11,10 +11,11 @@ pub use local_ci_core::plan::{
     JobRunDecision, NeedContext, PlannedJob, PlannedJobContainer, PlannedJobTarget, PlannedService,
     PlannedStep, RunPlan, RunSelection, SkippedWorkflow, WorkflowRunPlan, decide_job_run,
     decide_job_run_with_jobs, execution_route_for_job, expression_context_for_job,
-    expression_context_for_step, extract_static_step_outputs, format_runs_on, merged_job_env,
-    needs_context_for_job, needs_context_for_job_with_jobs, plan_workflow_document,
-    planned_container, planned_job_target, planned_services, planned_steps, resolve_job_outputs,
-    schedule_job_waves, schedule_key, try_plan_workflow_document, try_schedule_job_waves,
+    expression_context_for_step, extract_static_step_outputs, format_runs_on, job_planning_context,
+    merged_job_env, needs_context_for_job, needs_context_for_job_with_jobs, plan_workflow_document,
+    planned_container, planned_job_display_name, planned_job_target, planned_services,
+    planned_steps, resolve_job_outputs, schedule_job_waves, schedule_key,
+    try_plan_workflow_document, try_schedule_job_waves,
 };
 use local_ci_core::reusable::{
     ExpandedJobEntry, RemoteFetchError, RemoteWorkflowFetcher, RemoteWorkflowRef,

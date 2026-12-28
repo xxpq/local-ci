@@ -123,15 +123,17 @@ fn append_planned_jobs_for_entry(
     inputs.extend(entry.inputs.clone().unwrap_or_default());
 
     for context in contexts {
+        let expression_context = job_planning_context(context.as_ref(), &env, &inputs);
+        let display_name = entry.caller_job_id.as_ref().map_or_else(
+            || planned_job_display_name(job, &expression_context),
+            |_| entry.id.clone(),
+        );
         jobs.push(PlannedJob {
             id: entry.id.clone(),
             source_job_id: entry.source_task_name.clone(),
-            display_name: entry.caller_job_id.as_ref().map_or_else(
-                || job.name.clone().unwrap_or_else(|| entry.id.clone()),
-                |_| entry.id.clone(),
-            ),
+            display_name,
             runner_name: runner_name(base_run_num, job_index, context.as_ref()),
-            target: planned_job_target(job),
+            target: planned_job_target(job, &expression_context),
             needs: entry.needs.clone(),
             if_condition: job.if_condition.clone(),
             outputs: job.outputs.clone(),

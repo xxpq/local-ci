@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fixed the native Rust CLI to evaluate matrix expressions in job `name:` and `runs-on:` per matrix leg, so `Rust CLI (${{ matrix.os }})` shows each leg's OS and macOS legs from `runs-on: ${{ matrix.os }}` are classified as macOS instead of running in a Linux container.
 - Added a native release workflow that builds the six Rust CLI targets (linux-x64, linux-arm64, macos-x64, macos-arm64, win32-x64, win32-arm64) and publishes `x-studio-local-ci-<platformId>-<version>.tgz` assets to the `v<version>` GitHub Release, and completed Rust CLI NDJSON parity for x-studio: `job.*` / `step.*` lifecycle events are emitted in `--json` mode, detached worker markers are written, and `retry` tails the worker log until the next pause/finish sentinel.
 - Fixed simulated Git fetches to write `FETCH_HEAD`, allowing actions to check out the fetched commit in detached mode.
 - Restored SLSA provenance for the `@redwoodjs/agent-ci` compatibility package so pnpm's no-downgrade trust policy can upgrade safely.
